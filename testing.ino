@@ -20,13 +20,14 @@
 // #include "Logo_Tekom.h"
 
 // =====================================================
-// KONFIGURASI API & SERVER
+// KONFIGURASI API & SERVER (SMART GREEN COMPOSTER)
 // =====================================================
-const char* serverUrlMonitoring = "https://kr4batkompos.smkn4bogor.sch.id/api/v1/iot/monitoring";
-const char* serverUrlConfig     = "https://kr4batkompos.smkn4bogor.sch.id/api/v1/iot/alat/alt-001";
-const char* authUser            = "esp32_alt001";
-const char* authPass            = "rahasia123";
-const char* kodeAlat            = "alt-001";
+// Catatan: Ganti IP di bawah sesuai IP komputer server (misal: "http://172.16.12.69:8000" atau domain produksi)
+const char* serverBaseUrl       = "http://172.16.12.69:8000";
+const char* serverUrlTelemetry  = "http://172.16.12.69:8000/api/v1/devices/telemetry";
+const char* serverUrlCommandAck = "http://172.16.12.69:8000/api/v1/devices/commands/ack";
+const char* deviceApiKey        = "k5A9jdPJ3POHWKtkO6fNTxAgYoPQpUk7"; // API Key terdaftar untuk SGC-BGR-001
+const char* kodeAlat            = "SGC-BGR-001";
 
 // =====================================================
 // USER PINOUT
@@ -231,6 +232,7 @@ void taskRelaySequence();
 void taskLoadCell();
 void taskTemp();
 void stopProcessTimerAndRelay();
+void startProcessTimerAndRelay();
 bool postDataToAPI(IoTData data);
 void enqueueOfflineData(IoTData data);
 void sendImmediateIoTUpdate(String statusOverwrite);
@@ -238,6 +240,9 @@ void saveProcessState();
 void loadProcessState();
 void clearProcessState();
 void taskFinishedReset();
+void handlePendingCommand(JsonObject cmd);
+void sendAckCommand(int commandId, const char* status, const char* details);
+void tareScaleAndSave();
 
 // =====================================================
 // DATA SYNC & CONFIG MANAGEMENT
@@ -317,38 +322,9 @@ void clearProcessState() {
 }
 
 void fetchAppConfig() {
-  if (WiFi.status() != WL_CONNECTED) return;
-  
-  httpClient.setTimeout(5000); 
-  httpClient.begin(netClient, serverUrlConfig);
-  httpClient.setAuthorization(authUser, authPass);
-  
-  int httpCode = httpClient.GET();
-  if (httpCode == HTTP_CODE_OK) {
-    String payload = httpClient.getString();
-    DynamicJsonDocument doc(1024); 
-    DeserializationError error = deserializeJson(doc, payload);
-    
-    if (!error) {
-      // [BUG FIX] Gunakan isNull() check untuk semua field agar tidak salah parse
-      // Operator | tidak reliable untuk tipe float di ArduinoJson
-      if (!doc["data"]["batas_suhu_minus"].isNull()) HEATER_MIN_TEMP_C  = doc["data"]["batas_suhu_minus"].as<float>();
-      if (!doc["data"]["batas_suhu_plus"].isNull())  HEATER_TRIP_TEMP_C = doc["data"]["batas_suhu_plus"].as<float>();
-      if (!doc["data"]["durasi"].isNull())            countdownTotalSec  = doc["data"]["durasi"].as<uint32_t>() * 60;
-      if (!doc["data"]["interval_jeda"].isNull())     IOT_SYNC_INTERVAL  = doc["data"]["interval_jeda"].as<uint32_t>() * 1000;
-
-      // [BUG FIX] Hapus kondisi "hanya update jika berbeda" — selalu terapkan nilai dari server
-      if (sysState != ST_PROCESS) {
-        countdownRemainSec = countdownTotalSec;
-      }
-      saveAppConfig(HEATER_MIN_TEMP_C, HEATER_TRIP_TEMP_C, countdownTotalSec, IOT_SYNC_INTERVAL / 1000);
-      Serial.printf("[SYNC] Config dari server -> minTemp=%.1f C, maxTemp=%.1f C, durasi=%d dtk, interval=%d ms\n",
-                    HEATER_MIN_TEMP_C, HEATER_TRIP_TEMP_C, countdownTotalSec, IOT_SYNC_INTERVAL);
-    } else {
-      Serial.printf("[SYNC] ERROR parse JSON: %s\n", error.c_str());
-    }
-  }
-  httpClient.end();
+  // Kompatibilitas Smart Green Composter: Konfigurasi batas suhu dan timer
+  // disinkronkan secara otomatis dan dinamis via 'pending_command' (SET_TEMP_LIMIT / SET_TIMER)
+  // yang disertakan oleh server pada respons /api/v1/devices/telemetry.
 }
 
 void enqueueOfflineData(IoTData data) {
@@ -382,34 +358,152 @@ bool getDinamoState() {
   return relaySuhuAktif;
 }
 
+void sendAckCommand(int commandId, const char* status, const char* details) {
+  if (WiFi.status() != WL_CONNECTED) return;
+
+  httpClient.setTimeout(5000);
+  httpClient.begin(netClient, serverUrlCommandAck);
+  httpClient.addHeader("Content-Type", "application/json");
+  httpClient.addHeader("X-Device-Key", deviceApiKey);
+
+  DynamicJsonDocument doc(256);
+  doc["command_id"] = commandId;
+  doc["status"]     = status;
+  doc["details"]    = details;
+
+  String jsonPayload;
+  serializeJson(doc, jsonPayload);
+
+  Serial.printf("[CMD ACK] -> Mengirim konfirmasi cmd #%d: %s\n", commandId, jsonPayload.c_str());
+  int code = httpClient.POST(jsonPayload);
+  Serial.printf("[CMD ACK] <- Respon HTTP: %d\n", code);
+  httpClient.end();
+}
+
+void handlePendingCommand(JsonObject cmd) {
+  if (cmd.isNull()) return;
+
+  int commandId = cmd["command_id"].as<int>();
+  const char* type = cmd["type"].as<const char*>();
+  JsonObject params = cmd["parameters"].as<JsonObject>();
+
+  Serial.printf("\n[CMD RECEIVED] -> ID: %d, Type: %s\n", commandId, type ? type : "UNKNOWN");
+
+  if (!type) {
+    sendAckCommand(commandId, "failed", "Command type is missing");
+    return;
+  }
+
+  if (strcmp(type, "POWER_ON") == 0) {
+    if (params.containsKey("timer_minutes")) {
+      uint32_t mins = params["timer_minutes"].as<uint32_t>();
+      if (mins > 0) {
+        countdownTotalSec = mins * 60;
+        countdownRemainSec = countdownTotalSec;
+      }
+    }
+    sysState = ST_PROCESS;
+    startProcessTimerAndRelay();
+    saveProcessState();
+    renderCurrentScreen(true);
+    sendAckCommand(commandId, "executed", "Komposter berhasil dimulai (POWER_ON)");
+  }
+  else if (strcmp(type, "POWER_OFF") == 0 || strcmp(type, "EMERGENCY_STOP") == 0) {
+    stopProcessTimerAndRelay();
+    sysState = ST_IDLE;
+    isPaused = false;
+    clearProcessState();
+    renderCurrentScreen(true);
+    sendAckCommand(commandId, "executed", strcmp(type, "EMERGENCY_STOP") == 0 ? "Emergency stop dieksekusi" : "Komposter dimatikan (POWER_OFF)");
+  }
+  else if (strcmp(type, "SET_TIMER") == 0) {
+    if (params.containsKey("timer_minutes")) {
+      uint32_t mins = params["timer_minutes"].as<uint32_t>();
+      if (mins > 0) {
+        countdownTotalSec = mins * 60;
+        if (sysState != ST_PROCESS) {
+          countdownRemainSec = countdownTotalSec;
+        }
+        saveAppConfig(HEATER_MIN_TEMP_C, HEATER_TRIP_TEMP_C, countdownTotalSec, IOT_SYNC_INTERVAL / 1000);
+        renderCurrentScreen(true);
+        sendAckCommand(commandId, "executed", "Timer durasi berhasil diperbarui");
+      } else {
+        sendAckCommand(commandId, "failed", "Nilai timer_minutes tidak valid");
+      }
+    } else {
+      sendAckCommand(commandId, "failed", "Parameter timer_minutes tidak ditemukan");
+    }
+  }
+  else if (strcmp(type, "SET_TEMP_LIMIT") == 0) {
+    float minT = params.containsKey("min_temp") ? params["min_temp"].as<float>() : HEATER_MIN_TEMP_C;
+    float maxT = params.containsKey("max_temp") ? params["max_temp"].as<float>() : HEATER_TRIP_TEMP_C;
+    if (minT < maxT && maxT <= 70.0f) {
+      HEATER_MIN_TEMP_C = minT;
+      HEATER_TRIP_TEMP_C = maxT;
+      saveAppConfig(HEATER_MIN_TEMP_C, HEATER_TRIP_TEMP_C, countdownTotalSec, IOT_SYNC_INTERVAL / 1000);
+      renderCurrentScreen(true);
+      sendAckCommand(commandId, "executed", "Batas suhu komposter berhasil diperbarui");
+    } else {
+      sendAckCommand(commandId, "failed", "Nilai batas suhu tidak valid (min >= max atau max > 70C)");
+    }
+  }
+  else {
+    Serial.printf("[CMD UNKNOWN] Tipe perintah tidak dikenali: %s\n", type);
+    sendAckCommand(commandId, "failed", "Tipe perintah tidak didukung firmware");
+  }
+}
+
 bool postDataToAPI(IoTData data) {
   // netClient sudah global untuk mencegah heap fragmentation
   // httpClient sudah global
   httpClient.setTimeout(5000); 
-  httpClient.begin(netClient, serverUrlMonitoring);
+  httpClient.begin(netClient, serverUrlTelemetry);
   httpClient.addHeader("Content-Type", "application/json");
-  httpClient.setAuthorization(authUser, authPass);
+  httpClient.addHeader("X-Device-Key", deviceApiKey);
   
-  DynamicJsonDocument doc(512);
-  doc["kode_alat"]      = kodeAlat;
-  doc["suhu"]           = isnan(data.suhu) ? 0 : data.suhu;
-  doc["berat_awal"]     = isnan(data.berat_awal) ? 0 : data.berat_awal;
-  doc["berat_hasil"]    = isnan(data.berat_hasil) ? 0 : data.berat_hasil;
-  doc["susut"]          = isnan(data.susut) ? 0 : data.susut;
-  doc["durasi"]         = data.durasi;
-  doc["sisa_durasi"]    = data.sisa_durasi; 
-  doc["status_pemanas"] = data.heater_on ? "ON" : "OFF";
-  doc["status_dinamo"]  = data.dinamo_on ? "ON" : "OFF";
-  doc["status"]         = data.status;
+  DynamicJsonDocument doc(768);
+  doc["temperature"]        = isnan(data.suhu) ? 0.0f : data.suhu;
+  // Gunakan data berat aktif (berat_awal saat proses/ready, atau berat timbangan aktual)
+  float activeWeight = (data.berat_awal > 0.0f) ? data.berat_awal : data.berat_hasil;
+  doc["weight"]             = (activeWeight < 0.0f || isnan(activeWeight)) ? 0.0f : activeWeight;
+  doc["motor_state"]        = data.dinamo_on;
+  doc["heater_state"]       = data.heater_on;
+  doc["timer_remaining_sec"] = data.sisa_durasi;
+
+  JsonObject sensorStatus = doc.createNestedObject("sensor_status");
+  sensorStatus["thermocouple"] = (lastValidTempMs > 0 && millis() - lastValidTempMs < 10000) ? "OK" : "FAULT";
+  sensorStatus["load_cell"]    = scaleReady ? "OK" : "NOT_READY";
+  sensorStatus["relay"]        = "OK";
+  sensorStatus["rtc"]          = rtcOK ? "OK" : "FAULT";
+  sensorStatus["system_state"] = data.status;
   
   String jsonPayload;
   serializeJson(doc, jsonPayload);
   
-  Serial.println("\n[API] -> Mengirim Data:");
+  Serial.println("\n[API] -> Mengirim Telemetri ke Smart Green Composter:");
   Serial.println(jsonPayload);
   
   int httpResponseCode = httpClient.POST(jsonPayload);
   bool success = (httpResponseCode >= 200 && httpResponseCode < 300);
+
+  if (success) {
+    String responseString = httpClient.getString();
+    Serial.printf("[API] <- Respon Sukses (%d): %s\n", httpResponseCode, responseString.c_str());
+
+    DynamicJsonDocument respDoc(1024);
+    DeserializationError err = deserializeJson(respDoc, responseString);
+    if (!err) {
+      if (!respDoc["pending_command"].isNull()) {
+        JsonObject cmdObj = respDoc["pending_command"].as<JsonObject>();
+        handlePendingCommand(cmdObj);
+      }
+    } else {
+      Serial.printf("[API] JSON Deserialization error: %s\n", err.c_str());
+    }
+  } else {
+    Serial.printf("[API] <- Respon Gagal HTTP: %d\n", httpResponseCode);
+  }
+
   httpClient.end();
   return success;
 }
